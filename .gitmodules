@@ -1,0 +1,13 @@
+[submodule "waybar"]
+	path = waybar
+	url = https://github.com/kpagnivesh2011-png/waybar.git
+[submodule "niri"]
+	path = niri
+	url = https://github.com/kpagnivesh2011-png/niri.git
+[submodule "panels"]
+	path = panels
+	url = https://github.com/kpagnivesh2011-png/panels.git
+	branch = master
+[submodule "schnell-launcher"]
+	path = schnell-launcher
+	url = https://github.com/kpagnivesh2011-png/Schnell-launcher.git

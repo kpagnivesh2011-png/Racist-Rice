@@ -1,0 +1,10 @@
+[Unit]
+Description=Rotate wallpaper every 5 minutes
+
+[Timer]
+OnUnitActiveSec=5min
+AccuracySec=30s
+Persistent=false
+
+[Install]
+WantedBy=timers.target

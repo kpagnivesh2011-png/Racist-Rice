@@ -1,0 +1,9 @@
+{
+  "api_key": "PASTE_YOUR_GEMINI_API_KEY_HERE",
+  "model": "gemini-2.5-flash",
+  "system_prompt": "You are a helpful assistant in a terminal chat. Answer in Markdown. Use LaTeX for mathematics: $...$ inline and $$...$$ for display equations.",
+  "temperature": 0.7,
+  "max_output_tokens": 8192,
+  "max_context_chars": 120000,
+  "request_timeout": 120
+}

@@ -1,0 +1,260 @@
+#!/bin/sh
+# gamma-step — screen brightness and night-light control for Wayland.
+# Usage: gamma-step up | down | repair
+#        gamma-step night-on | night-off | night-toggle
+#
+# Keeps exactly one gammastep holder (manual location, fixed settings — nothing
+# automatic). Brightness is clamped to [0.50, 1.00]; at 1.00 with daylight
+# selected no holder runs. Night light is a manual warm mode (4500K vs 6500K)
+# combined with the brightness level in that same holder, so brightness and
+# colour temperature can never fight over exclusive gamma control.
+#
+# Both states persist in ~/.local/state/gamma-step/{brightness-level,nightlight} and
+# are restored at login by niri's spawn-at-startup `repair`; PID/lock stay in
+# $XDG_RUNTIME_DIR.
+#
+# Concurrency: rapid presses (or held-key auto-repeat) spawn overlapping
+# instances, which used to orphan extra holders that fought over exclusive
+# gamma control (visible as flashing). Instances are therefore serialized
+# with flock, old holders are stopped with TERM→KILL escalation, and a new
+# holder spawns only once none remain.
+# -r (no fading) makes each swap a single-frame cut instead of a fade up
+# through full brightness.
+set -u
+
+MIN=0.50
+MAX=1.00
+STEP=0.05
+DAY_TEMP=6500
+NIGHT_TEMP=4500
+
+RDIR="${GAMMA_STEP_RUNTIME_DIR:-${XDG_RUNTIME_DIR:-/tmp}/gamma-step}"
+# Persisted across logins (restored by niri's spawn-at-startup repair).
+# PID/lock stay in $RDIR: they are boot-ephemeral by nature and must
+# never survive a reboot.
+STATE_DIR="${GAMMA_STEP_STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/gamma-step}"
+LEVEL_FILE="$STATE_DIR/brightness-level"
+NIGHT_FILE="$STATE_DIR/nightlight"
+PID_FILE="$RDIR/pid"
+LOCK_FILE="$RDIR/lock"
+
+command -v gammastep >/dev/null 2>&1 || exit 1
+command -v awk >/dev/null 2>&1 || exit 1
+mkdir -p "$RDIR" "$STATE_DIR" || exit 1
+
+# Serialize overlapping runs (held-key auto-repeat). Wait briefly; drop the
+# press rather than pile up if the lock is held too long.
+if command -v flock >/dev/null 2>&1; then
+  exec 9>"$LOCK_FILE" || exit 1
+  flock -w 15 9 || exit 0
+fi
+
+read_level() {
+  _lvl="$MAX"
+  if [ -f "$LEVEL_FILE" ]; then
+    _lvl="$(cat "$LEVEL_FILE" 2>/dev/null)"
+  fi
+  case "$_lvl" in
+    ''|*[!0-9.]* ) _lvl="$MAX" ;;
+  esac
+  printf '%s' "$_lvl"
+}
+
+read_night() {
+  _night="off"
+  if [ -f "$NIGHT_FILE" ]; then
+    _night="$(cat "$NIGHT_FILE" 2>/dev/null)"
+  fi
+  case "$_night" in
+    on|off) ;;
+    *) _night="off" ;;
+  esac
+  printf '%s' "$_night"
+}
+
+clamp() {
+  # clamp $1 into [MIN, MAX], formatted %.2f
+  awk -v v="$1" -v lo="$MIN" -v hi="$MAX" \
+    'BEGIN { if (v > hi) v = hi; if (v < lo) v = lo; printf "%.2f", v }'
+}
+
+holders_running() {
+  pgrep -x gammastep >/dev/null 2>&1
+}
+
+stop_holders() {
+  # Precise PID first, then escalate, then name-based sweep.
+  if [ -f "$PID_FILE" ]; then
+    _old="$(cat "$PID_FILE" 2>/dev/null)"
+    case "$_old" in
+      ''|*[!0-9]* ) ;;
+      *)
+        if kill -0 "$_old" 2>/dev/null; then
+          kill -TERM "$_old" 2>/dev/null
+          _i=0
+          while kill -0 "$_old" 2>/dev/null && [ "$_i" -lt 20 ]; do
+            sleep 0.1
+            _i=$((_i + 1))
+          done
+          if kill -0 "$_old" 2>/dev/null; then
+            kill -KILL "$_old" 2>/dev/null
+            sleep 0.5
+          fi
+        fi
+        ;;
+    esac
+    rm -f "$PID_FILE"
+  fi
+  pkill -x gammastep 2>/dev/null
+  sleep 0.2
+}
+
+start_holder() {
+  # $1 = brightness level, $2 = temperature (day and night set equal: fixed).
+  # Close the lock FD first: the backgrounded holder must NOT inherit it,
+  # or the lock would stay held forever and all later presses would stall.
+  exec 9>&-
+  gammastep -l manual:lat=51.5:lon=0.0 -t "$2:$2" -b "$1:$1" -m wayland -r \
+    >/dev/null 2>&1 </dev/null &
+  printf '%s' "$!" > "$PID_FILE"
+}
+
+ping_bar() {
+  # Nudge waybar's brightness + night-light modules to refresh immediately.
+  #
+  # Never signal "repair", and never signal a just-started Waybar:
+  # SIGRTMIN+8 delivered before Waybar installs its handler has the
+  # default disposition (terminate), which silently kills a bar spawned
+  # at the same moment as this script (both are spawn-at-startup in
+  # niri). "repair" runs at login, when Waybar execs nightlight.sh fresh
+  # anyway, so its ping is pure race risk. The uptime guard covers
+  # non-repair actions pressed within the first seconds of a session.
+  [ "${ACTION:-}" = "repair" ] && return 0
+  for _pid in $(pgrep -x waybar 2>/dev/null); do
+    _age="$(ps -o etimes= -p "$_pid" 2>/dev/null | tr -d '[:space:]')"
+    case "$_age" in
+      ''|*[!0-9]*) continue ;;
+    esac
+    if [ "$_age" -ge 2 ]; then
+      kill -s RTMIN+8 "$_pid" 2>/dev/null || true
+    fi
+  done
+  return 0
+}
+
+notify_night() {
+  # $1 = on|off. Only explicit key/click actions call this; repair stays quiet.
+  command -v notify-send >/dev/null 2>&1 || return 0
+  if [ "$1" = "on" ]; then
+    notify-send -a "Night light" \
+      -i /usr/share/icons/hicolor/scalable/actions/xsi-night-light-symbolic.svg \
+      -t 1800 -h string:x-dunst-stack-tag:nightlight \
+      "Night light on" "${NIGHT_TEMP}K · Ctrl+Alt+[ for daylight" \
+      >/dev/null 2>&1 || true
+  else
+    notify-send -a "Night light" \
+      -i /usr/share/icons/hicolor/scalable/actions/xsi-night-light-disabled-symbolic.svg \
+      -t 1800 -h string:x-dunst-stack-tag:nightlight \
+      "Night light off" "${DAY_TEMP}K · Ctrl+Alt+] for night mode" \
+      >/dev/null 2>&1 || true
+  fi
+}
+
+case "${1:-}" in
+  up|down|repair|night-on|night-off|night-toggle) ;;
+  *) exit 2 ;;
+esac
+ACTION="$1"
+
+CUR_LEVEL="$(read_level)"
+CUR_NIGHT="$(read_night)"
+
+case "$ACTION" in
+  up)
+    NEW_LEVEL="$(awk -v l="$CUR_LEVEL" -v d="$STEP" -v lo="$MIN" -v hi="$MAX" \
+      'BEGIN { v = l + d; if (v > hi) v = hi; if (v < lo) v = lo; printf "%.2f", v }')"
+    NEW_NIGHT="$CUR_NIGHT"
+    ;;
+  down)
+    NEW_LEVEL="$(awk -v l="$CUR_LEVEL" -v d="-$STEP" -v lo="$MIN" -v hi="$MAX" \
+      'BEGIN { v = l + d; if (v > hi) v = hi; if (v < lo) v = lo; printf "%.2f", v }')"
+    NEW_NIGHT="$CUR_NIGHT"
+    ;;
+  repair)
+    NEW_LEVEL="$(clamp "$CUR_LEVEL")"
+    NEW_NIGHT="$CUR_NIGHT"
+    ;;
+  night-on)
+    NEW_LEVEL="$(clamp "$CUR_LEVEL")"
+    NEW_NIGHT="on"
+    ;;
+  night-off)
+    NEW_LEVEL="$(clamp "$CUR_LEVEL")"
+    NEW_NIGHT="off"
+    ;;
+  night-toggle)
+    NEW_LEVEL="$(clamp "$CUR_LEVEL")"
+    if [ "$CUR_NIGHT" = "on" ]; then NEW_NIGHT="off"; else NEW_NIGHT="on"; fi
+    ;;
+esac
+
+if [ "$NEW_NIGHT" = "on" ]; then
+  TEMP="$NIGHT_TEMP"
+else
+  TEMP="$DAY_TEMP"
+fi
+
+NEED_HOLDER=0
+if [ "$NEW_LEVEL" != "1.00" ] || [ "$NEW_NIGHT" = "on" ]; then
+  NEED_HOLDER=1
+fi
+
+ALIVE=0
+holders_running && ALIVE=1
+
+CHANGED=0
+if [ "$NEW_LEVEL" != "$CUR_LEVEL" ] || [ "$NEW_NIGHT" != "$CUR_NIGHT" ]; then
+  CHANGED=1
+fi
+
+# repair always reasserts a holder if one is wanted; ordinary actions only
+# restart when something actually changed or the holder state is inconsistent
+# (so pressing a key at a clamp boundary does not cause a needless flash).
+RESTART=0
+if [ "$ACTION" = "repair" ]; then
+  if [ "$NEED_HOLDER" = 1 ] || [ "$ALIVE" = 1 ]; then RESTART=1; fi
+elif [ "$CHANGED" = 1 ]; then
+  RESTART=1
+elif [ "$ALIVE" != "$NEED_HOLDER" ]; then
+  RESTART=1
+fi
+
+if [ "$RESTART" = 1 ]; then
+  stop_holders
+  if holders_running; then
+    # A foreign holder survived escalation: refuse to add another one.
+    # State files are left untouched so state stays truthful.
+    exit 1
+  fi
+fi
+
+printf '%s\n' "$NEW_LEVEL" > "$LEVEL_FILE"
+printf '%s\n' "$NEW_NIGHT" > "$NIGHT_FILE"
+
+if [ "$RESTART" = 1 ] && [ "$NEED_HOLDER" = 1 ]; then
+  start_holder "$NEW_LEVEL" "$TEMP"
+fi
+
+if [ "$CHANGED" = 1 ] || [ "$RESTART" = 1 ]; then
+  ping_bar
+fi
+
+if [ "$CHANGED" = 1 ]; then
+  case "$ACTION" in
+    night-on) notify_night on ;;
+    night-off) notify_night off ;;
+    night-toggle) notify_night "$NEW_NIGHT" ;;
+  esac
+fi
+
+exit 0

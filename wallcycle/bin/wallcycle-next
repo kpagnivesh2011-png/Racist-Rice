@@ -1,0 +1,35 @@
+#!/bin/sh
+# Switch to the next wallpaper immediately.
+#
+# If the rotation loop is running, poke it with SIGUSR1 so the loop stays the
+# only writer (two concurrent magick renders would fight over the wallpaper).
+# Otherwise fall back to a one-shot rotation.
+set -u
+
+WALLCYCLE="$HOME/.local/bin/wallcycle"
+PIDFILE="$HOME/.local/state/wallcycle/wallcycle.lock"
+
+# Verify the pid really is our loop by matching the script path in its argv --
+# a bare `--loop` test would also accept an unrelated process that happens to
+# use that flag, and a stale pid can point at a long-lived recycled pid.
+if [ -r "$PIDFILE" ]; then
+    pid=$(tr -d '\n' < "$PIDFILE" 2>/dev/null)
+    case "$pid" in
+        '' | *[!0-9]*) pid= ;;
+    esac
+    if [ -n "$pid" ] && [ -r "/proc/$pid/cmdline" ]; then
+        if tr '\0' '\n' < "/proc/$pid/cmdline" | grep -qx -- "$WALLCYCLE"; then
+            if kill -USR1 "$pid" 2>/dev/null; then
+                # The loop acks and confirms via dunstify; don't also render here.
+                exit 0
+            fi
+        fi
+    fi
+fi
+
+# No loop: render in the foreground so the wallpaper is live when this returns.
+if command -v dunstify >/dev/null 2>&1; then
+    dunstify -u low -r 9999 -h string:x-dunst-stack-tag:wallcycle \
+        -i /usr/share/archcraft/icons/dunst/themes.png "Switching wallpaper…" 2>/dev/null || true
+fi
+exec "$WALLCYCLE" --once

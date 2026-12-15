@@ -1,0 +1,56 @@
+#!/usr/bin/env python3
+"""Switch workspaces down/up based on the currently focused workspace number."""
+
+from __future__ import annotations
+
+import json
+import subprocess
+import sys
+
+
+def action_for_index(index: int) -> str:
+    """Return down on odd workspaces and up on even workspaces."""
+    return "focus-workspace-down" if index % 2 == 1 else "focus-workspace-up"
+
+
+def focused_workspace() -> dict | None:
+    output = subprocess.check_output(
+        ["niri", "msg", "-j", "workspaces"],
+        text=True,
+    )
+    workspaces = json.loads(output)
+
+    current = next(
+        (workspace for workspace in workspaces if workspace.get("is_focused")),
+        None,
+    )
+    if current is not None:
+        return current
+
+    return next(
+        (workspace for workspace in workspaces if workspace.get("is_active")),
+        None,
+    )
+
+
+def main() -> int:
+    try:
+        current = focused_workspace()
+        if current is None:
+            return 0
+
+        index = int(current.get("idx", 1))
+        action = action_for_index(index)
+        subprocess.run(
+            ["niri", "msg", "action", action],
+            check=True,
+        )
+    except (subprocess.CalledProcessError, json.JSONDecodeError, ValueError) as error:
+        print(f"niri-workspace-alternate: {error}", file=sys.stderr)
+        return 1
+
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,36 @@
+# Racist-Rice: version only the rice configs, ignore everything else in ~/.config
+/*
+!/.gitignore
+!/.gitmodules
+!/README.md
+!/AGENTS.md
+!/LICENSE
+
+!/waybar
+!/niri
+!/endcord/
+!/gemini-chat/
+!/fuzzel/
+!/foot/
+!/icons/
+!/panels
+!/wallcycle/
+!/bin/
+!/schnell-launcher
+!/dunst/
+
+# panel daemon caches (sources live in the panels submodule)
+__pycache__/
+*.pyc
+/panels/**/*.bak-*
+
+# endcord runtime caches / logs / state
+/endcord/*.ndjson
+/endcord/*.log
+/endcord/detected_apps_cache.json
+/endcord/state_*.json
+
+# sensitive local-only files (keep on disk, never commit)
+/endcord/profiles.json
+/endcord/summaries.json
+/gemini-chat/config.json

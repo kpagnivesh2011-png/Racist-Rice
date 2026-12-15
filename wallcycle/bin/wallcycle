@@ -1,0 +1,632 @@
+#!/usr/bin/env python3
+"""Rotate the wallpaper every N seconds, drawing an ImageMagick clock on it.
+
+Standalone wallpaper rotator (scale -> optional filter -> clock_filter
+via ImageMagick -> set wallpaper). All settings live in
+~/.config/wallcycle/wallcycle.conf (override with $WALLCYCLE_CONF).
+On first run an existing ~/.config/variety/variety.conf is imported once,
+then never read again.
+
+Usage:
+    wallcycle --once                # change now, then exit (default)
+    wallcycle --loop                # change every 300s until killed
+    wallcycle --interval 180 --loop # change every 3 min
+    wallcycle --next                # alias for --once
+    wallcycle --list                # show the image pool it picks from
+    wallcycle --pick                # choose an image with the picker
+    wallcycle --image PATH          # use exactly PATH for this rotation
+    wallcycle --no-clock            # change wallpaper without the clock
+    wallcycle --render-only OUT.jpg # render to OUT.jpg, never set wallpaper
+"""
+
+from __future__ import annotations
+
+import argparse
+import fcntl
+import hashlib
+import os
+import random
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+WALLCYCLE_CONF = Path(
+    os.environ.get("WALLCYCLE_CONF", Path.home() / ".config/wallcycle/wallcycle.conf")
+)
+LEGACY_VARIETY_CONF = Path.home() / ".config/variety/variety.conf"
+WALLPAPER_DIR = Path.home() / ".cache/wallcycle/wallpaper"
+STATE_DIR = Path.home() / ".local/state/wallcycle"
+HISTORY_FILE = STATE_DIR / "wallcycle-history"
+LOCK_FILE = STATE_DIR / "wallcycle.lock"
+LOG_FILE = STATE_DIR / "wallcycle.log"
+PREFIX = "wallpaper-rotate-"
+KEEP_WALLPAPERS = 3
+QUALITY = 92
+DUNST_ICON = "/usr/share/archcraft/icons/dunst/themes.png"
+
+# Cap ImageMagick's pixel cache and threads to keep RAM and CPU usage minimal;
+# larger images spill to disk instead.
+MAGICK_LIMITS = ["-limit", "memory", "16MiB", "-limit", "map", "32MiB", "-limit", "thread", "1"]
+
+IMAGE_EXTS = {
+    ".jpg", ".jpeg", ".png", ".gif", ".bmp", ".tif", ".tiff",
+    ".webp", ".jxl", ".j2k", ".jp2", ".ppm", ".pgm", ".pbm", ".pnm",
+}
+
+
+# --------------------------------------------------------------------------- #
+# wallcycle.conf parsing (+ one-time import from variety.conf)
+# --------------------------------------------------------------------------- #
+DEFAULT_CLOCK_FILTER = "-density 100 -font '/usr/share/fonts/custom/NeonCut.ttf' -pointsize %CLOCK_FONT_SIZE -gravity SouthEast -fill '#00000044' -annotate 0x0+[%HOFFSET+58]+[%VOFFSET+108] '%H:%M' -fill white -annotate 0x0+[%HOFFSET+60]+[%VOFFSET+110] '%H:%M' -font '/usr/share/fonts/custom/Anurati-Regular.otf' -pointsize 30 -fill '#00000044' -annotate 0x0+[%HOFFSET+58]+[%VOFFSET+60] '%^A %^B' -fill white -annotate 0x0+[%HOFFSET+60]+[%VOFFSET+62] '%^A %^B' -font '/usr/share/fonts/custom/NeonCut.ttf' -pointsize %DATE_FONT_SIZE -fill '#00000044' -annotate 0x0+[%HOFFSET+58]+[%VOFFSET+23] '%d' -fill white -annotate 0x0+[%HOFFSET+60]+[%VOFFSET+25] '%d'"
+
+DEFAULT_FOLDERS = [
+    "~/Pictures/walls/walls",
+    "~/Pictures/walls/backgrounds",
+]
+
+
+def parse_conf(path: Path) -> tuple[dict, dict, dict]:
+    """Hand-rolled INI reader.
+
+    configparser is unusable here: the file is full of literal `%HOFFSET` /
+    `%CLOCK_FONT_SIZE` sequences that BasicInterpolation would choke on.
+    """
+    top: dict[str, str] = {}
+    sources: dict[str, str] = {}
+    filters: dict[str, str] = {}
+    section = None
+
+    if not path.is_file():
+        return top, sources, filters
+
+    for raw in path.read_text(errors="replace").splitlines():
+        line = raw.strip()
+        if not line or line.startswith(("#", ";")):
+            continue
+        if line.startswith("[") and line.endswith("]"):
+            section = line[1:-1].strip().lower()
+            continue
+        if "=" not in line:
+            continue
+        key, _, value = line.partition("=")
+        key, value = key.strip(), value.strip()
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
+            value = value[1:-1]
+
+        bucket = {"sources": sources, "filters": filters}.get(section, top)
+        bucket[key] = value
+
+    return top, sources, filters
+
+
+def write_default_conf(path: Path, folders: list[str], conf: dict[str, str], filters: dict[str, str]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    lines = [
+        "# wallcycle configuration (independent of Variety).",
+        "# Edit folders under [sources] as True|folder|<path>.",
+        "",
+        f"clock_enabled = {conf.get('clock_enabled', 'True')}",
+        f"clock_font = {conf.get('clock_font', 'NeonCut 56')}",
+        f"clock_date_font = {conf.get('clock_date_font', 'NeonCut 24')}",
+        f"clock_filter = \"{conf.get('clock_filter', DEFAULT_CLOCK_FILTER)}\"",
+        "",
+        "[sources]",
+    ]
+    for i, folder in enumerate(folders, 1):
+        lines.append(f"src{i} = True|folder|{folder}")
+    lines.append("")
+    lines.append("[filters]")
+    if filters:
+        for key, value in filters.items():
+            lines.append(f"{key} = {value}")
+    else:
+        lines.append("filter1 = False|Keep original|")
+    path.write_text("\n".join(lines) + "\n")
+
+
+def ensure_conf() -> tuple[dict, dict, dict]:
+    """Load wallcycle.conf, importing once from variety.conf if needed.
+
+    Self-heal: if a previously written conf has no enabled sources (e.g. it was
+    generated before the wallpaper folders existed), repopulate from any default
+    folders that exist now, so the script doesn't stay permanently broken.
+    """
+    if WALLCYCLE_CONF.is_file():
+        top, sources, filters = parse_conf(WALLCYCLE_CONF)
+        if not enabled_sources(sources, top):
+            folders = [f for f in DEFAULT_FOLDERS if Path(os.path.expanduser(f)).is_dir()]
+            if folders:
+                write_default_conf(WALLCYCLE_CONF, folders, top, filters)
+                return parse_conf(WALLCYCLE_CONF)
+        return top, sources, filters
+    if LEGACY_VARIETY_CONF.is_file():
+        top, raw_sources, raw_filters = parse_conf(LEGACY_VARIETY_CONF)
+        folders = [str(p) for p in enabled_sources(raw_sources, top)]
+        if not folders:
+            folders = [f for f in DEFAULT_FOLDERS if Path(os.path.expanduser(f)).is_dir()]
+        write_default_conf(WALLCYCLE_CONF, folders, top, raw_filters)
+        print(f"wallcycle: imported {LEGACY_VARIETY_CONF} -> {WALLCYCLE_CONF}", file=sys.stderr)
+        return parse_conf(WALLCYCLE_CONF)
+    write_default_conf(WALLCYCLE_CONF, [f for f in DEFAULT_FOLDERS if Path(os.path.expanduser(f)).is_dir()], {}, {})
+    return parse_conf(WALLCYCLE_CONF)
+
+
+def enabled_sources(sources: dict[str, str], conf: dict[str, str]) -> list[Path]:
+    """Resolve [sources] entries into concrete image folders."""
+    folders: list[Path] = []
+
+    for value in sources.values():
+        parts = value.split("|", 2)
+        if len(parts) < 3 or parts[0].lower() != "true":
+            continue
+        kind, location = parts[1].strip(), parts[2].strip()
+
+        if kind == "favorites":
+            folders.append(Path(os.path.expanduser(conf.get("favorites_folder", "~/.config/wallcycle/Favorites"))))
+        elif kind == "fetched":
+            folders.append(Path(os.path.expanduser(conf.get("fetched_folder", "~/.config/wallcycle/Fetched"))))
+        elif kind == "folder":
+            folders.append(Path(os.path.expanduser(location)))
+
+    seen, out = set(), []
+    for folder in folders:
+        resolved = folder.resolve()
+        if resolved.is_dir() and resolved not in seen:
+            seen.add(resolved)
+            out.append(resolved)
+    return out
+
+
+def enabled_filters(filters: dict[str, str]) -> list[str]:
+    """Enabled image filters from the [filters] section (all False by default)."""
+    out = []
+    for value in filters.values():
+        parts = value.split("|", 2)
+        if len(parts) < 2 or parts[0].lower() != "true":
+            continue
+        args = parts[2].strip() if len(parts) > 2 else ""
+        if args:
+            out.append(args)
+    return out
+
+
+def list_images(folders: list[Path]) -> list[Path]:
+    images = []
+    for folder in folders:
+        for path in folder.rglob("*"):
+            if path.is_file() and path.suffix.lower() in IMAGE_EXTS:
+                images.append(path)
+    return sorted(images)
+
+
+# --------------------------------------------------------------------------- #
+# screen geometry (scale-to-cover math)
+# --------------------------------------------------------------------------- #
+def get_display_size() -> tuple[int, int]:
+    try:
+        import gi
+
+        gi.require_version("Gdk", "3.0")
+        from gi.repository import Gdk
+
+        display = Gdk.Display.get_default()
+        monitor = display.get_primary_monitor() if display else None
+        if display and monitor is None:
+            monitor = display.get_monitor(0)
+        if monitor is not None:
+            geometry = monitor.get_geometry()
+            scale = monitor.get_scale_factor() or 1
+            return int(geometry.width * scale), int(geometry.height * scale)
+    except Exception:
+        pass
+
+    print("wallcycle: Gdk unavailable, falling back to 1920x1080", file=sys.stderr)
+    return 1920, 1080
+
+
+def get_image_size(path: Path) -> tuple[int, int]:
+    try:
+        import gi
+
+        gi.require_version("GdkPixbuf", "2.0")
+        from gi.repository import GdkPixbuf
+
+        fmt, width, height = GdkPixbuf.Pixbuf.get_file_info(str(path))
+        if fmt:
+            return width, height
+    except Exception:
+        pass
+
+    out = subprocess.run(
+        ["magick", "identify", "-format", "%w %h", f"{path}[0]"],
+        capture_output=True, text=True, check=True,
+    ).stdout.split()
+    return int(out[0]), int(out[1])
+
+
+def compute_trimmed_offsets(
+    image_size: tuple[int, int], screen_size: tuple[int, int]
+) -> tuple[int, int]:
+    """Pixels trimmed per side when the image is scaled to cover the screen."""
+    iw, ih = image_size
+    screen_w, screen_h = screen_size
+    screen_ratio = float(screen_w) / screen_h
+    hoffset = voffset = 0
+    if screen_ratio > float(iw) / ih:  # image taller than screen ratio
+        scaledw = float(screen_w)
+        scaledh = ih * scaledw / iw
+        voffset = int((scaledh - float(scaledw) / screen_ratio) / 2)
+    else:  # image wider than screen ratio
+        scaledh = float(screen_h)
+        scaledw = iw * scaledh / ih
+        hoffset = int((scaledw - float(scaledh) * screen_ratio) / 2)
+    return hoffset, voffset
+
+
+# --------------------------------------------------------------------------- #
+# imagemagick command assembly
+# --------------------------------------------------------------------------- #
+def magick_cmd() -> str:
+    return shutil.which("magick") or "convert"
+
+
+def resolve_font_file(gtk_font_name: str) -> str:
+    """Resolve a GTK font name via fc-match, for %CLOCK_FONT_FILE."""
+    family, _, rest = gtk_font_name.rpartition(" ")
+    family = family or gtk_font_name
+    query = family + ":" + rest.replace(" ", ":") if rest else family
+    result = subprocess.run(
+        ["fc-match", "-f", "%{file[0]}", query],
+        capture_output=True, text=True, check=False,
+    )
+    return result.stdout if result.returncode == 0 else ""
+
+
+def build_filter_cmd(filename: Path, target: Path, filters) -> list[str] | None:
+    if not filters:
+        return None
+    w, h = get_display_size()
+    args = [magick_cmd(), *MAGICK_LIMITS, str(filename), "-scale", f"{w}x{h}^"]
+    filter_str = random.choice(filters).strip()
+    filter_str = filter_str.replace("%FILEPATH%", str(filename))
+    filter_str = filter_str.replace("%FILENAME%", filename.name)
+    args.extend(shlex.split(filter_str))
+    args.extend(["-quality", str(QUALITY), str(target)])
+    return args
+
+
+def build_clock_cmd(filename: Path, target: Path, conf) -> list[str] | None:
+    clock_filter = conf.get("clock_filter", "").strip()
+    if conf.get("clock_enabled", "True").lower() != "true" or not clock_filter:
+        return None
+
+    w, h = get_display_size()
+    hoffset, voffset = compute_trimmed_offsets(get_image_size(filename), (w, h))
+
+    clock_font = conf.get("clock_font", "Serif 56")
+    date_font = conf.get("clock_date_font", "Serif 24")
+    clock_size = clock_font.rpartition(" ")[2] or "56"
+    date_size = date_font.rpartition(" ")[2] or "24"
+
+    # Offsets first: anything still matching %H/%V would be eaten by strftime().
+    clock_filter = re.sub(r"\[\%HOFFSET([+-]\d+)\]", lambda m: str(hoffset + int(m.group(1))), clock_filter)
+    clock_filter = re.sub(r"\[\%VOFFSET([+-]\d+)\]", lambda m: str(voffset + int(m.group(1))), clock_filter)
+    clock_filter = clock_filter.replace("%CLOCK_FONT_FILE", resolve_font_file(clock_font))
+    clock_filter = clock_filter.replace("%DATE_FONT_FILE", resolve_font_file(date_font))
+    clock_filter = clock_filter.replace("%CLOCK_FONT_SIZE", clock_size)
+    clock_filter = clock_filter.replace("%DATE_FONT_SIZE", date_size)
+    clock_filter = time.strftime(clock_filter, time.localtime())  # must be last
+
+    return [
+        magick_cmd(), *MAGICK_LIMITS, str(filename), "-scale", f"{w}x{h}^",
+        *shlex.split(clock_filter), "-quality", str(QUALITY), str(target),
+    ]
+
+
+# --------------------------------------------------------------------------- #
+# setting the wallpaper
+# --------------------------------------------------------------------------- #
+def awww_namespace() -> str | None:
+    """Namespace of the running awww-daemon, if it was started with one."""
+    result = subprocess.run(["pgrep", "-a", "awww-daemon"], capture_output=True, text=True, check=False)
+    for line in result.stdout.splitlines():
+        if "awww-daemon" not in line:
+            continue
+        parts = line.split()
+        if "--namespace" in parts:
+            return parts[parts.index("--namespace") + 1]
+    return None
+
+
+def set_wallpaper(image: Path) -> None:
+    if shutil.which("awww") and shutil.which("awww-daemon"):
+        namespace = awww_namespace()
+        if namespace:
+            cmd = ["awww", "img", "--namespace", namespace, "--transition-type", "none", str(image)]
+        else:
+            cmd = ["awww", "img", "--transition-type", "none", str(image)]
+        run(cmd)
+        return
+
+    if shutil.which("swww"):
+        run(["swww", "img", str(image), "--fill"])
+        return
+
+    if shutil.which("swaybg"):
+        subprocess.run(["pkill", "swaybg"], capture_output=True)
+        run(["swaybg", "-i", str(image), "-m", "fill"])
+        return
+
+    if shutil.which("hyprctl"):
+        run(["hyprctl", "hyprpaper", "preload", str(image)])
+        run(["hyprctl", "hyprpaper", "wallpaper", f",{image}"])
+        return
+
+    raise SystemExit("wallcycle: no wallpaper setter found (awww/swww/swaybg/hyprpaper)")
+
+
+def run(cmd: list[str]) -> None:
+    result = subprocess.run(cmd, capture_output=True, text=True)
+    if result.returncode != 0:
+        print(f"wallcycle: command failed: {' '.join(shlex.quote(c) for c in cmd)}", file=sys.stderr)
+        if result.stderr.strip():
+            print(result.stderr.strip(), file=sys.stderr)
+
+
+# --------------------------------------------------------------------------- #
+# history / cleanup
+# --------------------------------------------------------------------------- #
+def read_history() -> list[str]:
+    try:
+        return [line.strip() for line in HISTORY_FILE.read_text().splitlines() if line.strip()]
+    except OSError:
+        return []
+
+
+def write_history(history: list[str]) -> None:
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    HISTORY_FILE.write_text("\n".join(history[-20:]) + "\n")
+
+
+def pick_image(images: list[Path]) -> Path:
+    history = read_history()
+    pool = [p for p in images if str(p) not in history] or images
+    return random.choice(pool)
+
+
+def cleanup(directory: Path, keep: Path) -> None:
+    others = sorted(
+        (p for p in directory.glob(f"{PREFIX}*") if p != keep),
+        key=lambda p: p.stat().st_mtime,
+        reverse=True,
+    )
+    for path in others[KEEP_WALLPAPERS - 1 :]:
+        path.unlink(missing_ok=True)
+
+
+def discard(path: Path, temps: set[Path]) -> None:
+    """Delete one of our own pipeline temp files.
+
+    Only ever touches paths explicitly registered as temps. The final wallpaper
+    shares the PREFIX and directory, so a name-based check would not be enough,
+    and when no step ran the pipeline's "stage" is still the user's original
+    image -- deleting that would destroy their wallpaper.
+    """
+    if path in temps:
+        path.unlink(missing_ok=True)
+
+
+def sweep_stale(max_age: int = 900) -> None:
+    """Remove temp stages orphaned by a killed run."""
+    if not WALLPAPER_DIR.is_dir():
+        return
+    cutoff = time.time() - max_age
+    for path in WALLPAPER_DIR.glob(f"{PREFIX}*.s[01].*"):
+        try:
+            if path.stat().st_mtime < cutoff:
+                path.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+# --------------------------------------------------------------------------- #
+# main rotation step
+# --------------------------------------------------------------------------- #
+def rotate(
+    conf, sources, filters, no_clock: bool, render_only: Path | None = None,
+    image_override: Path | None = None,
+) -> Path:
+    if image_override is not None:
+        image = image_override
+    else:
+        images = list_images(sources)
+        if not images:
+            raise SystemExit("wallcycle: no images found in the enabled wallcycle sources")
+        image = pick_image(images)
+    WALLPAPER_DIR.mkdir(parents=True, exist_ok=True)
+    sweep_stale()
+
+    digest = hashlib.md5(str(image).encode()).hexdigest()[:16]
+    stem = WALLPAPER_DIR / f"{PREFIX}{digest}"
+    final = render_only if render_only is not None else stem.with_suffix(".jpg")
+
+    # With no filters enabled, the last stage must write straight to the
+    # last stage must write straight to the final JPEG -- no extra re-encode.
+    # Only a filter needs an intermediate, since magick can't read and write the
+    # same path in one command.
+    steps: list[tuple[list[str], Path]] = []
+    temps: set[Path] = set()
+    stage = image
+
+    filter_out = stem.with_name(f"{stem.name}.s0.jpg")
+    filter_cmd = build_filter_cmd(stage, filter_out, filters)
+    if filter_cmd:
+        steps.append((filter_cmd, filter_out))
+        temps.add(filter_out)
+
+    if not no_clock:
+        clock_cmd = build_clock_cmd(stage, final, conf)
+        if clock_cmd:
+            steps.append((clock_cmd, final))
+
+    for cmd, out in steps:
+        run(cmd)
+        discard(stage, temps)
+        stage = out
+
+    if not steps:
+        # No filter and no clock: nothing has scaled the image yet.
+        w, h = get_display_size()
+        run([magick_cmd(), *MAGICK_LIMITS, str(stage), "-scale", f"{w}x{h}^",
+             "-quality", str(QUALITY), str(final)])
+
+    if render_only is None:
+        set_wallpaper(final)
+        cleanup(WALLPAPER_DIR, final)
+        history = read_history()
+        history.append(str(image))
+        write_history(history)
+
+    print(f"wallcycle: {image.name} -> {final}", file=sys.stderr)
+    return final
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(
+        prog="wallcycle",
+        description="Rotate the wallpaper with an ImageMagick clock filter.",
+    )
+    parser.add_argument("--once", "--next", action="store_true", help="change now and exit (default)")
+    parser.add_argument("--loop", action="store_true", help="keep changing on an interval")
+    parser.add_argument("--interval", type=int, default=300, metavar="SEC", help="seconds between changes (default 300)")
+    parser.add_argument("--no-clock", action="store_true", help="skip the ImageMagick clock overlay")
+    parser.add_argument("--list", action="store_true", help="list the image pool and exit")
+    parser.add_argument("--pick", action="store_true", help="choose an image with the picker")
+    parser.add_argument("--image", type=Path, metavar="PATH", help="use exactly PATH instead of picking randomly")
+    parser.add_argument("--render-only", type=Path, metavar="OUT.jpg", help="render to OUT.jpg without setting the wallpaper")
+    args = parser.parse_args()
+
+    if args.pick:
+        for flag, active in (
+            ("--image", args.image is not None),
+            ("--loop", args.loop),
+            ("--list", args.list),
+            ("--render-only", args.render_only is not None),
+        ):
+            if active:
+                parser.error(f"--pick cannot be combined with {flag}")
+
+        picker = Path(__file__).resolve().with_name("wallcycle-pick")
+        if not picker.is_file():
+            raise SystemExit(f"wallcycle: picker not found: {picker}")
+        env = os.environ.copy()
+        env["WALLCYCLE_BIN"] = str(Path(__file__).resolve())
+        try:
+            os.execve(str(picker), [str(picker)], env)
+        except OSError as exc:
+            raise SystemExit(f"wallcycle: cannot run picker {picker}: {exc}")
+
+    if args.image is not None:
+        if args.loop:
+            parser.error("--image cannot be combined with --loop")
+        args.image = args.image.expanduser().resolve()
+        if not args.image.is_file():
+            raise SystemExit(f"wallcycle: image not found: {args.image}")
+
+    conf, raw_sources, raw_filters = ensure_conf()
+
+    sources = enabled_sources(raw_sources, conf)
+    filters = enabled_filters(raw_filters)
+
+    if args.list:
+        images = list_images(sources)
+        print(f"# {len(images)} images from {len(sources)} source(s):")
+        for folder in sources:
+            print(f"#   {folder}")
+        for path in images:
+            print(path)
+        return 0
+
+    if not args.loop:
+        rotate(conf, sources, filters, args.no_clock, args.render_only, args.image)
+        return 0
+
+    # Single-instance guard so overlapping renders can't stomp each other.
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    lock = open(LOCK_FILE, "w")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        raise SystemExit("wallcycle: another instance is already running")
+    # Publish the pid so wallcycle-next can signal us directly. Matching on a
+    # `pgrep -f wallcycle --loop` pattern would also hit unrelated processes
+    # (any shell whose command line merely mentions it).
+    lock.write(f"{os.getpid()}\n")
+    lock.flush()
+
+    # SIGUSR1 = "switch now", used by the menu item. Keeping the loop as the only
+    # writer avoids racing a manual --once against the timer mid-render.
+    import signal
+    import threading
+
+    wake = threading.Event()
+    signal.signal(signal.SIGUSR1, lambda *_: wake.set())
+
+    def notify(message: str, icon: str) -> None:
+        """dunstify feedback. A render takes 3-12s on this CPU, so without this
+        the menu button looks dead and gets clicked repeatedly."""
+        if not shutil.which("dunstify"):
+            return
+        subprocess.run(
+            ["dunstify", "-u", "low", "-r", "9999",
+             "-h", "string:x-dunst-stack-tag:wallcycle", "-i", icon, message],
+            capture_output=True, check=False,
+        )
+
+    def rotate_once(manual: bool = False) -> None:
+        started = time.monotonic()
+        try:
+            rotate(conf, sources, filters, args.no_clock)
+            if manual:
+                notify(f"Wallpaper changed in {time.monotonic() - started:.1f}s", DUNST_ICON)
+        except SystemExit as exc:
+            print(f"wallcycle: {exc}", file=sys.stderr)
+        except Exception as exc:  # keep looping through transient errors
+            print(f"wallcycle: rotation failed: {exc}", file=sys.stderr)
+            if manual:
+                notify(f"Wallpaper failed: {exc}", DUNST_ICON)
+
+    manual = False
+    while True:
+        started = time.monotonic()
+        rotate_once(manual=manual)
+        if manual:
+            # Debounce: requests that arrived *while* this render was running are
+            # already satisfied by it, so drop them. Without this, a burst of
+            # clicks queues one extra render per straggler.
+            wake.clear()
+        # Deadline is anchored to the start of this render, so a slow image does
+        # not push the whole schedule out.
+        deadline = time.monotonic() + max(1, args.interval - (time.monotonic() - started))
+        # Wait in slices: a plain time.sleep() would swallow the SIGUSR1 wakeup
+        # until the full interval elapsed (PEP 475 resumes the sleep).
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 or wake.wait(min(1.0, remaining)):
+                break
+        # A wake means the *next* iteration is the requested switch. Returning to
+        # the top (rather than rendering here) keeps exactly one rotate per
+        # iteration -- otherwise a manual switch fires a second render at once.
+        manual = wake.is_set()
+        if manual:
+            wake.clear()
+            # Acknowledge before rendering, not after: a render takes 3-19s here.
+            notify("Switching wallpaper…", DUNST_ICON)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

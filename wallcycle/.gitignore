@@ -1,0 +1,6 @@
+# Built picker binary (rebuild via install.sh / meson in picker/)
+/bin/wallcycle-pick
+# Meson build dir for the picker
+/picker/build/
+__pycache__/
+*.pyc

@@ -1,0 +1,46 @@
+#!/usr/bin/env python3
+"""Focus an existing window by app_id, or launch a command if none exists."""
+
+from __future__ import annotations
+
+import json
+import subprocess
+import sys
+
+
+def find_window(app_id: str) -> int | None:
+    """Return the id of the first window with the given app_id."""
+    output = subprocess.check_output(["niri", "msg", "-j", "windows"], text=True)
+    for window in json.loads(output):
+        if window.get("app_id") == app_id:
+            return int(window["id"])
+    return None
+
+
+def main() -> int:
+    if len(sys.argv) < 3:
+        print("usage: niri-run-or-raise APP_ID COMMAND [ARGS...]", file=sys.stderr)
+        return 2
+
+    app_id = sys.argv[1]
+    command = sys.argv[2:]
+
+    try:
+        window_id = find_window(app_id)
+    except (subprocess.CalledProcessError, json.JSONDecodeError, KeyError, ValueError) as error:
+        print(f"niri-run-or-raise: {error}", file=sys.stderr)
+        window_id = None
+
+    if window_id is not None:
+        subprocess.run(
+            ["niri", "msg", "action", "focus-window", "--id", str(window_id)],
+            check=False,
+        )
+    else:
+        subprocess.run(command, check=False)
+
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

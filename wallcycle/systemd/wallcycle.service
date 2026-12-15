@@ -1,0 +1,17 @@
+[Unit]
+Description=Rotate wallpaper once (wallcycle)
+Documentation=file:///home/mish/.local/bin/wallcycle
+
+[Service]
+Type=oneshot
+ExecStart=/home/mish/.local/bin/wallcycle --once
+SyslogIdentifier=wallcycle
+TimeoutStartSec=300
+Nice=19
+IOSchedulingClass=idle
+CPUQuota=25%
+MemoryHigh=96M
+MemoryMax=128M
+MemorySwapMax=64M
+TasksMax=32
+OOMScoreAdjust=1000

@@ -1,0 +1,12 @@
+#!/bin/sh
+# Start the cliphist clipboard watchers once per session.
+# cliphist is daemonless (SQLite); these two watchers are the only resident
+# cost. The [w] trick keeps pgrep from matching this script's own command line.
+set -u
+
+for type in text image; do
+    pattern="[w]l-paste --type $type --watch cliphist store"
+    if ! pgrep -u "$(id -u)" -f "$pattern" >/dev/null 2>&1; then
+        setsid wl-paste --type "$type" --watch cliphist store >/dev/null 2>&1 &
+    fi
+done

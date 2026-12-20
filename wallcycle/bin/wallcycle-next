@@ -3,7 +3,8 @@
 #
 # If the rotation loop is running, poke it with SIGUSR1 so the loop stays the
 # only writer (two concurrent magick renders would fight over the wallpaper).
-# Otherwise fall back to a one-shot rotation.
+# Otherwise fall back to a one-shot rotation. This is an explicit manual
+# request, so --force bypasses the automatic resource/age guard.
 set -u
 
 WALLCYCLE="$HOME/.local/bin/wallcycle"
@@ -32,4 +33,4 @@ if command -v dunstify >/dev/null 2>&1; then
     dunstify -u low -r 9999 -h string:x-dunst-stack-tag:wallcycle \
         -i /usr/share/archcraft/icons/dunst/themes.png "Switching wallpaper…" 2>/dev/null || true
 fi
-exec "$WALLCYCLE" --once
+exec "$WALLCYCLE" --once --force

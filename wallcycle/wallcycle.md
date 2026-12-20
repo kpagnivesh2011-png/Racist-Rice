@@ -8,6 +8,24 @@ Standalone wallpaper rotator (`~/.local/bin/wallcycle`) that picks an image from
 - **Periodic timer disabled:** `wallcycle.timer` (the old 5-minute timer) is disabled (`systemctl --user disable --now wallcycle.timer`) and is not started at session start.
 - **Manual rotation:** Run `wallcycle --once` (or `wallcycle-next` / `wallcycle --pick`).
 
+## Resource / Age Guard
+
+Automatic runs are skipped (exit 0, logged to stderr/journal as
+`wallcycle: skipped (guard): …`) unless all three pass — checked before any
+ImageMagick work, with the CPU value from a 1s `/proc/stat` sample:
+
+- at least `guard_min_age_sec` (600s) since the last successful change
+  (mtime of `wallcycle-history` / newest applied wallpaper in the cache)
+- system CPU busy below `guard_max_cpu_percent` (40%)
+- RAM used (`MemTotal − MemAvailable`) below `guard_max_ram_mb` (1700 MB)
+
+Thresholds live in `wallcycle.conf` (`guard_enabled`, `guard_min_age_sec`,
+`guard_max_cpu_percent`, `guard_max_ram_mb`; invalid values fall back to the
+defaults above). Guarded paths: the boot-service `--once` and automatic
+`--loop` ticks (retry next interval). Manual paths bypass it: `--force`,
+`--image`, `--pick`, `--render-only`, and `wallcycle-next` (which passes
+`--force`; loop SIGUSR1 requests are manual too).
+
 ## Resource Limits
 
 To minimize CPU, memory, and I/O impact:

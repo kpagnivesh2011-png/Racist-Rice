@@ -17,6 +17,13 @@ Usage:
     wallcycle --image PATH          # use exactly PATH for this rotation
     wallcycle --no-clock            # change wallpaper without the clock
     wallcycle --render-only OUT.jpg # render to OUT.jpg, never set wallpaper
+    wallcycle --force               # apply even if the resource/age guard fails
+
+Automatic runs (--once from the boot service, --loop ticks) are guarded:
+they are skipped (exit 0, logged) unless it has been >=600s since the last
+change, system CPU is below 40% and RAM used is below 1700 MB (all tunable
+via guard_* keys in wallcycle.conf). Manual runs (--image, --pick,
+wallcycle-next, loop SIGUSR1) and --force bypass the guard.
 """
 
 from __future__ import annotations
@@ -112,6 +119,10 @@ def write_default_conf(path: Path, folders: list[str], conf: dict[str, str], fil
         f"clock_enabled = {conf.get('clock_enabled', 'True')}",
         f"clock_font = {conf.get('clock_font', 'NeonCut 56')}",
         f"clock_date_font = {conf.get('clock_date_font', 'NeonCut 24')}",
+        f"guard_enabled = {conf.get('guard_enabled', 'True')}",
+        f"guard_min_age_sec = {conf.get('guard_min_age_sec', '600')}",
+        f"guard_max_cpu_percent = {conf.get('guard_max_cpu_percent', '40')}",
+        f"guard_max_ram_mb = {conf.get('guard_max_ram_mb', '1700')}",
         f"clock_filter = \"{conf.get('clock_filter', DEFAULT_CLOCK_FILTER)}\"",
         "",
         "[sources]",
@@ -434,6 +445,94 @@ def sweep_stale(max_age: int = 900) -> None:
 
 
 # --------------------------------------------------------------------------- #
+# resource / age guard (automatic runs only; manual runs pass --force)
+# --------------------------------------------------------------------------- #
+def _guard_number(conf, key: str, default: float) -> float:
+    try:
+        return float(conf.get(key, ""))
+    except (TypeError, ValueError):
+        return default
+
+
+def ram_used_mb() -> float:
+    """RAM actually in use: MemTotal - MemAvailable (not just MemFree)."""
+    try:
+        info = {}
+        for line in Path("/proc/meminfo").read_text().splitlines():
+            key, _, rest = line.partition(":")
+            info[key.strip()] = int(rest.split()[0])
+        return (info["MemTotal"] - info["MemAvailable"]) / 1024
+    except (OSError, ValueError, KeyError, IndexError):
+        return float("inf")  # unknown: treat as over the limit
+
+
+def _cpu_times() -> tuple[int, int]:
+    for line in Path("/proc/stat").read_text().splitlines():
+        if line.startswith("cpu "):
+            fields = [int(x) for x in line.split()[1:]]
+            idle = fields[3] + (fields[4] if len(fields) > 4 else 0)  # idle + iowait
+            return sum(fields), idle
+    raise ValueError("no cpu line in /proc/stat")
+
+
+def cpu_busy_percent(sample_sec: float = 1.0) -> float:
+    """System-wide busy % measured over a short /proc/stat sample."""
+    try:
+        total_a, idle_a = _cpu_times()
+        time.sleep(max(0.0, sample_sec))
+        total_b, idle_b = _cpu_times()
+    except (OSError, ValueError):
+        return 100.0  # unknown: treat as busy
+    total = total_b - total_a
+    if total <= 0:
+        return 0.0
+    return min(100.0, max(0.0, 100.0 * (1 - (idle_b - idle_a) / total)))
+
+
+def last_change_time() -> float:
+    """Mtime of the last successful change (history file / newest wallpaper)."""
+    candidates = []
+    if HISTORY_FILE.is_file():
+        candidates.append(HISTORY_FILE.stat().st_mtime)
+    if WALLPAPER_DIR.is_dir():
+        for path in WALLPAPER_DIR.glob(f"{PREFIX}*.jpg"):
+            if ".s0." in path.name or ".s1." in path.name:
+                continue  # pipeline temp, not an applied wallpaper
+            candidates.append(path.stat().st_mtime)
+    return max(candidates, default=0.0)
+
+
+def guard_status(
+    conf, *, force: bool = False,
+    cpu_pct: float | None = None, ram_mb: float | None = None,
+    age_sec: float | None = None,
+) -> tuple[bool, list[str]]:
+    """(ok, reasons). Age/CPU/RAM may be injected by tests; None = measure."""
+    if force:
+        return True, []
+    if conf.get("guard_enabled", "True").strip().lower() not in ("true", "1", "yes", "on"):
+        return True, []
+    min_age = _guard_number(conf, "guard_min_age_sec", 600)
+    max_cpu = _guard_number(conf, "guard_max_cpu_percent", 40)
+    max_ram = _guard_number(conf, "guard_max_ram_mb", 1700)
+    if cpu_pct is None:
+        cpu_pct = cpu_busy_percent()
+    if ram_mb is None:
+        ram_mb = ram_used_mb()
+    if age_sec is None:
+        changed = last_change_time()
+        age_sec = time.time() - changed if changed else float("inf")
+    reasons = []
+    if cpu_pct >= max_cpu:
+        reasons.append(f"cpu={cpu_pct:.1f}% >= {max_cpu:g}%")
+    if ram_mb >= max_ram:
+        reasons.append(f"ram={ram_mb:.0f}MB >= {max_ram:g}MB")
+    if age_sec < min_age:
+        reasons.append(f"age={age_sec:.0f}s < {min_age:g}s since last change")
+    return (not reasons, reasons)
+
+
+# --------------------------------------------------------------------------- #
 # main rotation step
 # --------------------------------------------------------------------------- #
 def rotate(
@@ -508,6 +607,7 @@ def main() -> int:
     parser.add_argument("--pick", action="store_true", help="choose an image with the picker")
     parser.add_argument("--image", type=Path, metavar="PATH", help="use exactly PATH instead of picking randomly")
     parser.add_argument("--render-only", type=Path, metavar="OUT.jpg", help="render to OUT.jpg without setting the wallpaper")
+    parser.add_argument("--force", action="store_true", help="apply even if the resource/age guard fails (manual override)")
     args = parser.parse_args()
 
     if args.pick:
@@ -552,6 +652,13 @@ def main() -> int:
         return 0
 
     if not args.loop:
+        # Guard automatic --once (boot service). Explicit --image, --render-only
+        # and --force are manual/test paths and always run.
+        if args.render_only is None and args.image is None and not args.force:
+            ok, reasons = guard_status(conf)
+            if not ok:
+                print(f"wallcycle: skipped (guard): {'; '.join(reasons)}", file=sys.stderr)
+                return 0
         rotate(conf, sources, filters, args.no_clock, args.render_only, args.image)
         return 0
 
@@ -588,6 +695,11 @@ def main() -> int:
         )
 
     def rotate_once(manual: bool = False) -> None:
+        if not manual and not args.force:
+            ok, reasons = guard_status(conf)
+            if not ok:
+                print(f"wallcycle: skipped (guard): {'; '.join(reasons)}", file=sys.stderr)
+                return
         started = time.monotonic()
         try:
             rotate(conf, sources, filters, args.no_clock)

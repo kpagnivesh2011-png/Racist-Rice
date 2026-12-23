@@ -26,6 +26,13 @@ defaults above). Guarded paths: the boot-service `--once` and automatic
 `--image`, `--pick`, `--render-only`, and `wallcycle-next` (which passes
 `--force`; loop SIGUSR1 requests are manual too).
 
+A `--once` run re-checks transient cpu/ram failures every `guard_poll_sec`
+(10s) for up to `guard_wait_sec` (240s) before skipping — at boot/login the
+machine is saturated (CPU was 91–99% at the first sample on every boot
+2026-12-20…22, so a single-shot check never passed and, with the timer
+disabled, never retried). An age failure skips immediately. The service
+unit's `TimeoutStartSec=600` covers the wait plus the render.
+
 ## Resource Limits
 
 To minimize CPU, memory, and I/O impact:
@@ -37,11 +44,15 @@ To minimize CPU, memory, and I/O impact:
   - `IOSchedulingClass=idle`
   - `OOMScoreAdjust=1000`
   - `CPUQuota=25%`
-  - `MemoryHigh=96M`
-  - `MemoryMax=128M`
-  - `MemorySwapMax=64M`
+  - `MemoryHigh=512M`
+  - `MemoryMax=768M`
+  - `MemorySwapMax=256M`
   - `TasksMax=32`
-  - `TimeoutStartSec=300`
+  - `TimeoutStartSec=600` (240s guard retry wait + render)
+  - Memory limits were 96M/128M/64M until 2026-12-22: at those values a
+    4096x2303 PNG render crawled (>600s, timeout-killed; tmpfs pixel-cache
+    pages count toward the cgroup) while the same render took ~12s with
+    memory limits lifted, so they are now sized to actually fit a render.
 
 ## Related Files
 

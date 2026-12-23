@@ -22,8 +22,11 @@ Usage:
 Automatic runs (--once from the boot service, --loop ticks) are guarded:
 they are skipped (exit 0, logged) unless it has been >=600s since the last
 change, system CPU is below 40% and RAM used is below 1700 MB (all tunable
-via guard_* keys in wallcycle.conf). Manual runs (--image, --pick,
-wallcycle-next, loop SIGUSR1) and --force bypass the guard.
+via guard_* keys in wallcycle.conf). A --once run re-checks transient
+cpu/ram failures every guard_poll_sec for up to guard_wait_sec (boot/login
+is saturated for the first minute(s)); an age failure skips immediately.
+Manual runs (--image, --pick, wallcycle-next, loop SIGUSR1) and --force
+bypass the guard.
 """
 
 from __future__ import annotations
@@ -123,6 +126,8 @@ def write_default_conf(path: Path, folders: list[str], conf: dict[str, str], fil
         f"guard_min_age_sec = {conf.get('guard_min_age_sec', '600')}",
         f"guard_max_cpu_percent = {conf.get('guard_max_cpu_percent', '40')}",
         f"guard_max_ram_mb = {conf.get('guard_max_ram_mb', '1700')}",
+        f"guard_wait_sec = {conf.get('guard_wait_sec', '240')}",
+        f"guard_poll_sec = {conf.get('guard_poll_sec', '10')}",
         f"clock_filter = \"{conf.get('clock_filter', DEFAULT_CLOCK_FILTER)}\"",
         "",
         "[sources]",
@@ -532,6 +537,39 @@ def guard_status(
     return (not reasons, reasons)
 
 
+def guard_wait_status(
+    conf, *, force: bool = False,
+    wait_sec: float | None = None, poll_sec: float | None = None,
+    _status_fn=None,
+) -> tuple[bool, list[str]]:
+    """guard_status, re-checking transient failures until a budget expires.
+
+    At boot/login the machine is saturated for the first minute(s) (CPU was
+    91-99% when the boot service sampled it, every boot), so a single-shot
+    check there always skips and -- with no timer running -- never retries.
+    CPU/RAM failures are transient: poll again after ``poll_sec`` until
+    ``wait_sec`` (guard_wait_sec / guard_poll_sec in wallcycle.conf) elapses.
+    An age failure is not transient on that timescale and returns at once.
+    """
+    if force:
+        return True, []
+    if wait_sec is None:
+        wait_sec = _guard_number(conf, "guard_wait_sec", 240)
+    if poll_sec is None:
+        poll_sec = _guard_number(conf, "guard_poll_sec", 10)
+    check = _status_fn or (lambda: guard_status(conf))
+    deadline = time.monotonic() + max(0.0, wait_sec)
+    while True:
+        ok, reasons = check()
+        if ok:
+            return True, []
+        if any(r.startswith("age=") for r in reasons):
+            return False, reasons
+        if time.monotonic() >= deadline:
+            return False, reasons
+        time.sleep(max(0.0, poll_sec))
+
+
 # --------------------------------------------------------------------------- #
 # main rotation step
 # --------------------------------------------------------------------------- #
@@ -655,9 +693,14 @@ def main() -> int:
         # Guard automatic --once (boot service). Explicit --image, --render-only
         # and --force are manual/test paths and always run.
         if args.render_only is None and args.image is None and not args.force:
-            ok, reasons = guard_status(conf)
+            # Re-check transient cpu/ram failures: at boot the single-shot
+            # sample always lands in the login CPU spike.
+            guard_started = time.monotonic()
+            ok, reasons = guard_wait_status(conf)
             if not ok:
-                print(f"wallcycle: skipped (guard): {'; '.join(reasons)}", file=sys.stderr)
+                waited = time.monotonic() - guard_started
+                suffix = f" (after {waited:.0f}s of retries)" if waited >= 2 else ""
+                print(f"wallcycle: skipped (guard): {'; '.join(reasons)}{suffix}", file=sys.stderr)
                 return 0
         rotate(conf, sources, filters, args.no_clock, args.render_only, args.image)
         return 0

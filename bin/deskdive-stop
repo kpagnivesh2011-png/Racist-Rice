@@ -1,0 +1,75 @@
+#!/usr/bin/env python3
+"""Stop everything DeskDive: proxy service, daemon, UI and any
+standalone deskdive processes. Leaves ydotool.service running."""
+import os
+import signal
+import subprocess
+import sys
+import time
+
+DESKDIVE = "/home/mish/.local/bin/deskdive"
+
+
+def run(cmd, timeout=15):
+    try:
+        subprocess.run(cmd, capture_output=True, timeout=timeout)
+    except Exception:
+        pass
+
+
+def deskdive_pids():
+    pids = []
+    for pid in os.listdir("/proc"):
+        if not pid.isdigit():
+            continue
+        try:
+            argv = open(f"/proc/{pid}/cmdline", "rb").read().split(b"\0")
+        except OSError:
+            continue
+        argv = [a.decode(errors="ignore") for a in argv if a]
+        if argv and argv[0].endswith("/deskdive"):
+            pids.append(int(pid))
+    return pids
+
+
+def notify(summary, body="", urgent=False):
+    cmd = ["notify-send"] + (["-u", "critical"] if urgent else []) + [summary]
+    if body:
+        cmd.append(body)
+    run(cmd, timeout=5)
+
+
+def main():
+    run([DESKDIVE, "daemon", "stop"])
+    run(["systemctl", "--user", "stop", "deskdive-concise-proxy.service"])
+
+    for pid in deskdive_pids():
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except OSError:
+            pass
+    time.sleep(1)
+    survivors = deskdive_pids()
+    for pid in survivors:
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except OSError:
+            pass
+    time.sleep(0.5)
+
+    remaining = deskdive_pids()
+    proxy = subprocess.run(
+        ["systemctl", "--user", "is-active", "deskdive-concise-proxy.service"],
+        capture_output=True, text=True,
+    )
+    if remaining or proxy.stdout.strip() == "active":
+        notify("DeskDive stop incomplete",
+               f"remaining pids={remaining} proxy={proxy.stdout.strip()}",
+               urgent=True)
+        return 1
+    notify("DeskDive stopped", "All DeskDive processes terminated")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
